@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import ActivityKit
 import LoopCore
 
 /// Een melding van de coach die op Vandaag getoond wordt.
@@ -61,6 +62,8 @@ final class AppModel: ObservableObject {
         didSet { saveMessages() }
     }
     @Published var errorText: String?
+    /// Een loop die niet opgeslagen raakte omdat de app afgesloten werd (22 dec).
+    @Published var recoveredRun: CompletedRun?
 
     let calendar = PlanCalendar.default
     private let store: RunStore?
@@ -83,6 +86,7 @@ final class AppModel: ObservableObject {
         refreshPlan()
         refreshRecords()
         catchUp()
+        recoverRun()
     }
 
     // MARK: - Plan
@@ -402,6 +406,37 @@ final class AppModel: ObservableObject {
         rescheduleReminders()   // een verwijderde plantraining krijgt opnieuw een melding
     }
 
+    /// Kijkt bij de start van de app of er nog een niet opgeslagen loop staat.
+    private func recoverRun() {
+        guard let store, let run = store.activeRun() else { return }
+        guard !runs.contains(where: { $0.id == run.id }), run.distance >= 100 || run.duration >= 180 else {
+            store.deleteActiveRun()
+            return
+        }
+        recoveredRun = run
+        // De Live Activity van die loop loopt anders gewoon door.
+        Task {
+            for activity in Activity<RunActivityAttributes>.activities {
+                await activity.end(nil, dismissalPolicy: .immediate)
+            }
+        }
+    }
+
+    /// Een herstelde loop toch niet bewaren.
+    func discardRecoveredRun() {
+        if let run = recoveredRun { store?.deleteGpsLog(id: run.id) }
+        store?.deleteActiveRun()
+        recoveredRun = nil
+    }
+
+    // MARK: - GPS-logboek (22 dec)
+
+    /// Het logboek van een loop, nil als het er niet is.
+    func gpsLogURL(for id: UUID) -> URL? {
+        guard let store, store.hasGpsLog(id: id) else { return nil }
+        return store.gpsLogURL(id: id)
+    }
+
     /// Bewaart een gelopen loop en geeft hem aan de coach.
     /// Geeft de id's terug van de nieuwe meldingen, om ze meteen na de loop te tonen.
     @discardableResult
@@ -414,9 +449,12 @@ final class AppModel: ObservableObject {
             errorText = "De loop kon niet bewaard worden: \(error.localizedDescription)"
             return []
         }
+        store.deleteActiveRun()   // staat nu tussen de gewone loopjes
         refreshRecords()
         guard let result = run.coachResult else { return [] }
-        let events = mutateCoach { $0.record(result) } ?? []
+        // Een herstelde loop kan intussen als gemist genoteerd zijn: dat vervalt dan.
+        let recovered = recoveredRun?.id == run.id
+        let events = mutateCoach { recovered ? $0.recordLinked(result) : $0.record(result) } ?? []
         let new = events.map { CoachMessage(event: $0) }
         messages.append(contentsOf: new)
         return new.map(\.id)

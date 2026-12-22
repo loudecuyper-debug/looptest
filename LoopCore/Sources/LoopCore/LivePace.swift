@@ -55,12 +55,11 @@ public struct LivePace: Equatable {
     /// Een GPS-meting. `time` is de looptijd (zonder pauzes) op het moment van de meting.
     public mutating func addGPS(speed: Double, speedAccuracy: Double, at time: TimeInterval) {
         if LivePace.isUsable(speed: speed, speedAccuracy: speedAccuracy) {
-            lastGps = time
+            lastGps = max(lastGps ?? time, time)
             feed(.gps, speed: speed, at: time, tau: speedAccuracy <= 0.5 ? 5 : 8)
-        } else if gpsFresh(at: time), self.speed != nil {
-            lastUpdate = max(lastUpdate ?? time, time)   // even vasthouden
         }
-        // Anders neemt de pasteller het over via addPedometer.
+        // Anders blijft de laatste waarde staan (hooguit `staleSeconds`), tot de pasteller het
+        // na `holdSeconds` overneemt via addPedometer.
     }
 
     /// Tempo van de pasteller in seconden per km.
@@ -84,6 +83,11 @@ public struct LivePace: Equatable {
     }
 
     private mutating func feed(_ src: Source, speed raw: Double, at time: TimeInterval, tau: TimeInterval) {
+        // Na een gat zeggen de oude metingen niets meer over het tempo nu (22 dec).
+        if let last = lastUpdate, time - last > LivePace.holdSeconds {
+            recent = []
+            if time - last > LivePace.staleSeconds { speed = nil }
+        }
         if src != source {
             recent = []
             source = src

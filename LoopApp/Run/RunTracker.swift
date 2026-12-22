@@ -7,6 +7,7 @@ import ActivityKit
 import LoopCore
 
 /// Het echte lopen: GPS, klok, stem, kadans en Live Activity rond de `WorkoutEngine` uit LoopCore.
+/// De rekenregels voor afstand en autopauze staan in LoopCore (`DistanceTracker`, `AutoPause`), met tests.
 /// Gebouwd op de proof of concept (Diagnose, getest op 18 okt, verwijderd op 20 okt).
 final class RunTracker: NSObject, ObservableObject, CLLocationManagerDelegate {
     enum Phase { case countdown, running, finished }
@@ -42,14 +43,21 @@ final class RunTracker: NSObject, ObservableObject, CLLocationManagerDelegate {
     private var realStart: Date?
     private var pausedAt: Date?
     private var timer: Timer?
-    private var lastLocation: CLLocation?
-    private var samples: [(t: TimeInterval, d: Double)] = []
+    /// Laatste goede punt van het aftellen, als vertrekpunt.
+    private var warmupFix: GpsFix?
+    /// Totale afstand: posities, snelheid en pasteller (22 dec, zie LoopCore).
+    private var tracker = DistanceTracker()
     /// Tempo "nu": Doppler-snelheid, anders even vasthouden, anders de pasteller (22 okt, zie LoopCore).
     private var livePace = LivePace()
     private var track = RouteTrack()
     private var steps: Int?
     private var activity: Activity<RunActivityAttributes>?
     private var lastActivityUpdate = Date.distantPast
+
+    // Tussentijds bewaren en GPS-logboek (22 dec)
+    private let runID = UUID()
+    private let recorder: RunRecorder
+    private var lastDraft = Date.distantPast
 
     // Signalen (20 okt)
     private let mode = CueMode.current
@@ -61,10 +69,7 @@ final class RunTracker: NSObject, ObservableObject, CLLocationManagerDelegate {
 
     // Automatisch pauzeren (20 okt, schakelaar in Instellingen)
     private let autoPauseOn = CueSettings.autoPauseEnabled
-    private var autoPauseAnchor: CLLocation?
-    private var movingFixes = 0
-    /// Looptijd bij het laatste hervatten: daarna eerst 15 s niet opnieuw automatisch pauzeren.
-    private var lastResumeElapsed: TimeInterval = -100
+    private var autoPause = AutoPause()
 
     init(workout: PlannedWorkout?, planDay: PlanDay?, zones: PaceZones?) {
         self.workout = workout
@@ -77,6 +82,7 @@ final class RunTracker: NSObject, ObservableObject, CLLocationManagerDelegate {
         let voice = Speaker(duck: CueSettings.duckMusic)
         voice.rateFactor = CueSettings.currentRateFactor
         speaker = voice
+        recorder = RunRecorder(id: runID, logging: CueSettings.gpsLogEnabled)
         super.init()
         manager.delegate = self
         manager.activityType = .fitness
@@ -210,8 +216,9 @@ final class RunTracker: NSObject, ObservableObject, CLLocationManagerDelegate {
         pausedAt = Date()
         paused = true
         autoPaused = auto
-        autoPauseAnchor = auto ? lastLocation : nil
-        movingFixes = 0
+        tracker.pause()
+        autoPause.paused()
+        recorder.event(auto ? "autopauze" : "pauze", row(.event, at: Date()))
         announce(auto ? "Automatisch gepauzeerd." : "Gepauzeerd.", signal: .pauze)
         updateActivity(force: true)
     }
@@ -222,10 +229,11 @@ final class RunTracker: NSObject, ObservableObject, CLLocationManagerDelegate {
         pausedAt = nil
         paused = false
         autoPaused = false
-        autoPauseAnchor = nil
-        lastResumeElapsed = currentElapsed()
-        lastLocation = nil   // stuk tijdens de pauze telt niet mee
+        let now = Date()
+        autoPause.resumed(at: currentElapsed())
+        tracker.start(at: now.timeIntervalSince1970)   // stuk tijdens de pauze telt niet mee
         livePace.reset()     // tempo opnieuw opbouwen na stilstaan
+        recorder.event("hervat", row(.event, at: now))
         announce("Verder.", signal: .hervat)
         update()
         updateActivity(force: true)
@@ -271,6 +279,7 @@ final class RunTracker: NSObject, ObservableObject, CLLocationManagerDelegate {
         speaker.stopAll()
         endActivity(immediately: true)
         RunControlCenter.handler = nil
+        recorder.discard()
         result = nil
         phase = .finished
     }
@@ -312,9 +321,11 @@ final class RunTracker: NSObject, ObservableObject, CLLocationManagerDelegate {
         startDate = now
         realStart = now
         phase = .running
-        samples = [(t: 0, d: 0)]
         livePace.reset()
-        if let loc = lastLocation { record(loc, at: 0) }
+        tracker.start(at: now.timeIntervalSince1970, from: warmupFix)
+        if let fix = warmupFix, tracker.hasAnchor { record(fix, at: 0) }
+        recorder.start()
+        recorder.event("start", row(.event, at: now))
         engine.start().forEach { handle($0) }
         startPedometer(from: now)
         update()
@@ -326,19 +337,51 @@ final class RunTracker: NSObject, ObservableObject, CLLocationManagerDelegate {
         return (pausedAt ?? Date()).timeIntervalSince(s)
     }
 
-    private func update() {
+    /// Looptijd op het moment van een meting (sinds 1970).
+    private func elapsed(at time: TimeInterval) -> TimeInterval {
+        guard let s = startDate else { return 0 }
+        return max(0, time - s.timeIntervalSince1970)
+    }
+
+    /// `since`: tot wanneer de afstand al bijgewerkt was, zodat km-tijden kloppen na een GPS-gat.
+    private func update(since: TimeInterval? = nil) {
         guard phase == .running, !paused else { return }
         let now = currentElapsed()
         elapsed = now
         currentPace = livePace.pace(at: now)
-        let out = engine.update(elapsed: now, distance: distance, pace: currentPace)
+        let out = engine.update(elapsed: now, distance: distance, pace: currentPace,
+                                since: since.map { elapsed(at: $0) })
         apply(out)
         if !out.finished {
             checkCountdownSignal(now)
             checkBackOnPace(now)
             checkAutoPause(now)
             updateActivity(force: !out.finishedBlocks.isEmpty)
+            saveDraft()
         }
+    }
+
+    /// Elke 30 s de stand op schijf, zodat de loop niet weg is als iOS de app afsluit.
+    private func saveDraft() {
+        let now = Date()
+        guard now.timeIntervalSince(lastDraft) >= 30, !tooShortToSave else { return }
+        lastDraft = now
+        var copy = engine
+        let t = currentElapsed()
+        _ = copy.stop(elapsed: t, distance: distance)
+        recorder.saveDraft(makeRun(copy, duration: t))
+    }
+
+    private func makeRun(_ engine: WorkoutEngine, duration: TimeInterval) -> CompletedRun {
+        let avgCadence: Double? = {
+            guard let steps, duration > 60 else { return nil }
+            return Double(steps) / duration * 60
+        }()
+        var run = engine.completedRun(date: realStart ?? Date(), planDay: planDay, workout: workout,
+                                      distance: distance, duration: duration, route: track,
+                                      cadence: avgCadence)
+        run.id = runID
+        return run
     }
 
     private func apply(_ out: EngineUpdate) {
@@ -405,28 +448,13 @@ final class RunTracker: NSObject, ObservableObject, CLLocationManagerDelegate {
         return s.kind == .warmup || s.kind == .cooldown || (s.kind == .steady && s.isEasy)
     }
 
-    /// Stilstaan: minder dan 8 m in de laatste 10 s, met een verse, nauwkeurige GPS-meting
-    /// (zonder GPS pauzeert de app dus niet, bv. in een tunnel).
+    /// Stilstaan (regels in `AutoPause`, LoopCore). De klok gaat terug naar het moment waarop je stilviel.
     private func checkAutoPause(_ now: TimeInterval) {
-        guard autoPauseAllowed, now >= 20, now - lastResumeElapsed >= 15,
-              let last = lastLocation, abs(last.timestamp.timeIntervalSinceNow) < 5,
-              last.horizontalAccuracy >= 0, last.horizontalAccuracy <= 20,
-              let ref = samples.last(where: { $0.t <= now - 10 }) else { return }
-        let slow = last.speed < 0 || last.speed < 0.8
-        if distance - ref.d < 8, slow {
-            pause(auto: true)
-        }
-    }
-
-    /// Weer vertrekken: twee metingen na elkaar sneller dan 1,6 m/s of meer dan 15 m van waar je stilstond.
-    private func checkAutoResume(_ loc: CLLocation) {
-        let moved = autoPauseAnchor.map { loc.distance(from: $0) > 15 } ?? false
-        if loc.speed >= 1.6 || moved {
-            movingFixes += 1
-        } else {
-            movingFixes = 0
-        }
-        if movingFixes >= 2 { resume() }
+        guard autoPauseAllowed, let since = autoPause.stillSince(now: now, distance: distance) else { return }
+        let stopped = engine.rewind(to: since)
+        startDate = startDate?.addingTimeInterval(max(0, now - stopped))
+        track.clampTimes(to: stopped)
+        pause(auto: true)
     }
 
     /// Na een tempowaarschuwing: één melding zodra je 8 s aan een stuk weer in je zone loopt.
@@ -453,17 +481,13 @@ final class RunTracker: NSObject, ObservableObject, CLLocationManagerDelegate {
     private func finish() {
         timer?.invalidate()
         timer = nil
-        let duration = elapsed
-        let avgCadence: Double? = {
-            guard let steps, duration > 60 else { return nil }
-            return Double(steps) / duration * 60
-        }()
+        recorder.event("stop", row(.event, at: Date()))
         stopSensors()
         paused = false
         pausedAt = nil
-        result = engine.completedRun(date: realStart ?? Date(), planDay: planDay, workout: workout,
-                                     distance: distance, duration: duration, route: track,
-                                     cadence: avgCadence)
+        let run = makeRun(engine, duration: elapsed)
+        recorder.finish(run)   // blijft op schijf tot je op Opslaan tikt
+        result = run
         phase = .finished
         endActivity(immediately: false)
         RunControlCenter.handler = nil
@@ -487,12 +511,31 @@ final class RunTracker: NSObject, ObservableObject, CLLocationManagerDelegate {
                 guard let self else { return }
                 self.steps = data.numberOfSteps.intValue
                 if let c = data.currentCadence?.doubleValue { self.cadence = c * 60 }
+                self.addSteps(data)
                 // Tempo van de pasteller (seconden per meter): terugval als de GPS-snelheid wegvalt.
                 if self.phase == .running, !self.paused, let p = data.currentPace?.doubleValue, p > 0 {
-                    self.livePace.addPedometer(paceSecondsPerKm: p * 1000, at: self.currentElapsed())
+                    self.livePace.addPedometer(paceSecondsPerKm: p * 1000, at: self.elapsed(at: data.endDate.timeIntervalSince1970))
                 }
             }
         }
+    }
+
+    /// Afstand van de pasteller: telt enkel mee als de GPS wegvalt.
+    private func addSteps(_ data: CMPedometerData) {
+        guard phase == .running else { return }
+        let time = data.endDate.timeIntervalSince1970
+        if let total = data.distance?.doubleValue {
+            let before = tracker.accountedUntil
+            if tracker.addPedometer(total: total, at: time) > 0 {
+                distance = tracker.distance
+                update(since: before)
+            }
+        }
+        var r = row(.pedometer, at: data.endDate)
+        r.stepDistance = data.distance?.doubleValue
+        r.stepPace = data.currentPace.map { $0.doubleValue * 1000 }
+        r.steps = data.numberOfSteps.intValue
+        recorder.log(r)
     }
 
     // MARK: - GPS
@@ -510,54 +553,57 @@ final class RunTracker: NSObject, ObservableObject, CLLocationManagerDelegate {
     }
 
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+        let before = paused ? nil : tracker.accountedUntil   // net hervat: niet verder terug dan de pauze
         for loc in locations { handle(loc) }
-        if phase == .running && !paused { update() }
+        if phase == .running && !paused { update(since: before) }
     }
 
     private func handle(_ loc: CLLocation) {
         guard phase != .finished else { return }
         gpsAccuracy = loc.horizontalAccuracy
-        let age = -loc.timestamp.timeIntervalSinceNow
-        // Tempo nu: de Doppler-snelheid, ook als de positie minder nauwkeurig is (LivePace kijkt
-        // zelf naar speedAccuracy). Tijd = moment van de meting, want op de achtergrond komen
-        // metingen soms in groepjes binnen.
-        if phase == .running, !paused, abs(age) < 10 {
-            livePace.addGPS(speed: loc.speed, speedAccuracy: loc.speedAccuracy,
-                            at: max(0, currentElapsed() - max(0, age)))
-        }
-        guard loc.horizontalAccuracy >= 0, loc.horizontalAccuracy <= 30,
-              abs(age) < 10 else { return }
+        let fix = GpsFix(time: loc.timestamp.timeIntervalSince1970,
+                         latitude: loc.coordinate.latitude, longitude: loc.coordinate.longitude,
+                         accuracy: loc.horizontalAccuracy, speed: loc.speed, speedAccuracy: loc.speedAccuracy)
         guard phase == .running else {   // tijdens het aftellen enkel opwarmen
-            lastLocation = loc
+            if fix.hasUsablePosition { warmupFix = fix }
             return
         }
-        if paused {
-            if autoPaused { checkAutoResume(loc) }
-            return
+        // Tijd = moment van de meting, want op de achtergrond komen metingen soms in groepjes binnen.
+        let t = elapsed(at: fix.time)
+        // Tempo nu: de Doppler-snelheid, ook als de positie minder nauwkeurig is (LivePace kijkt
+        // zelf naar speedAccuracy).
+        if !paused, abs(loc.timestamp.timeIntervalSinceNow) < 10 {
+            livePace.addGPS(speed: loc.speed, speedAccuracy: loc.speedAccuracy, at: t)
         }
 
-        if let last = lastLocation {
-            var d = loc.distance(from: last)
-            let dt = max(loc.timestamp.timeIntervalSince(last.timestamp), 0.5)
-            guard d / dt < 12 else { return }   // sprongen sneller dan 43 km/u zijn GPS-ruis
-            // Zwak signaal (positie ±15 m of slechter): verspringende punten blazen de afstand op.
-            // Met een bruikbare Doppler-snelheid telt een stuk hooguit snelheid × tijd + 20%.
-            if loc.horizontalAccuracy > 15, dt <= 5,
-               LivePace.isUsable(speed: loc.speed, speedAccuracy: loc.speedAccuracy) {
-                d = min(d, loc.speed * dt * 1.2)
-            }
-            distance += d
+        let out = tracker.add(fix)
+        distance = tracker.distance
+        var r = row(.gps, at: loc.timestamp)
+        r.set(fix, out)
+        recorder.log(r)
+
+        if paused {
+            if autoPaused, autoPause.movesAgain(fix) { resume() }
+            return
         }
-        lastLocation = loc
-        let t = currentElapsed()
-        record(loc, at: t)
-        samples.append((t: t, d: distance))
-        if samples.count > 400 { samples.removeFirst(samples.count - 400) }
+        // Ook een punt dat te laat kwam voor de afstand hoort nog in de route.
+        guard fix.hasUsablePosition, t > (track.times.last ?? 0) else { return }
+        record(fix, at: t)
+        autoPause.add(fix, elapsed: t, distance: distance)
     }
 
-    private func record(_ loc: CLLocation, at t: TimeInterval) {
-        route.append(loc.coordinate)
-        track.append(latitude: loc.coordinate.latitude, longitude: loc.coordinate.longitude, time: t)
+    private func record(_ fix: GpsFix, at t: TimeInterval) {
+        route.append(CLLocationCoordinate2D(latitude: fix.latitude, longitude: fix.longitude))
+        track.append(latitude: fix.latitude, longitude: fix.longitude, time: t)
+    }
+
+    /// Een regel voor het GPS-logboek met de huidige stand van de app.
+    private func row(_ kind: GpsLogRow.Kind, at time: Date) -> GpsLogRow {
+        GpsLogRow(kind: kind, time: time.timeIntervalSince1970, received: Date().timeIntervalSince1970,
+                  elapsed: paused ? currentElapsed() : elapsed(at: time.timeIntervalSince1970),
+                  state: paused ? (autoPaused ? .autoPaused : .paused) : .running,
+                  background: UIApplication.shared.applicationState == .background,
+                  appDistance: distance, pace: currentPace, paceSource: livePace.source?.rawValue)
     }
 
     // MARK: - Live Activity

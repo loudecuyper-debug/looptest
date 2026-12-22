@@ -15,6 +15,7 @@ enum CueSettings {
     static let remaining = "cueRemaining"
     static let duck = "duckMusic"
     static let autoPause = "autoPause"
+    static let gpsLog = "gpsLog"
 
     static func rateFactor(_ setting: Int) -> Float {
         switch setting {
@@ -40,6 +41,9 @@ enum CueSettings {
     /// Automatisch pauzeren bij stilstaan (standaard aan).
     static var autoPauseEnabled: Bool { bool(autoPause, true) }
 
+    /// GPS-logboek bijhouden (standaard uit).
+    static var gpsLogEnabled: Bool { bool(gpsLog, false) }
+
     static var currentRateFactor: Float {
         rateFactor(UserDefaults.standard.object(forKey: voiceRate) as? Int ?? 1)
     }
@@ -57,6 +61,7 @@ struct SettingsView: View {
     @AppStorage(CueSettings.remaining) private var cueRemaining = false
     @AppStorage(CueSettings.duck) private var duckMusic = true
     @AppStorage(CueSettings.autoPause) private var autoPause = true
+    @AppStorage(CueSettings.gpsLog) private var gpsLog = false
     @AppStorage(ReminderSettings.training) private var remindTraining = true
     @AppStorage(ReminderSettings.time) private var remindTime = ReminderSettings.defaultTime
     @AppStorage(ReminderSettings.evening) private var remindEvening = false
@@ -262,6 +267,7 @@ struct SettingsView: View {
             VStack(alignment: .leading, spacing: 0) {
                 SectionLabel("Lopen", color: Theme.muted).padding(.bottom, 10)
                 toggleRow("Automatisch pauzeren", "Bij stilstaan, bv. aan een verkeerslicht. Niet tijdens snelle blokken en herstel, daar loopt de klok door.", $autoPause)
+                toggleRow("GPS-logboek", "Bewaart elke meting van een loop om afstanden te vergelijken. Je vindt het in het detail van de loop. De laatste \(RunStore.keepGpsLogs) blijven bewaard.", $gpsLog)
             }
         }
     }

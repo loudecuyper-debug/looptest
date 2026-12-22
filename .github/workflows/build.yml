@@ -59,7 +59,9 @@ jobs:
           name: LoopApp-ipa
           path: LoopApp.ipa
 
+      # Enkel vanaf main: een proefbuild van een andere branch maakt geen release.
       - name: Publiceren als release (makkelijk downloaden op je iPhone)
+        if: github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: build-${{ github.run_number }}

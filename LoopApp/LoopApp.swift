@@ -81,6 +81,13 @@ struct RootView: View {
             await Reminders.requestIfNeeded()
             model.rescheduleReminders()
         }
+        .fullScreenCover(item: $model.recoveredRun) { run in
+            AfterRunView(run: run, onDiscard: { model.discardRecoveredRun() }) { model.recoveredRun = nil }
+                .environmentObject(model)
+                .background(Theme.background.ignoresSafeArea())
+                .foregroundStyle(Theme.text)
+                .preferredColorScheme(.dark)
+        }
         .alert("Er liep iets mis", isPresented: Binding(present: $model.errorText)) {
             Button("OK", role: .cancel) {}
         } message: {

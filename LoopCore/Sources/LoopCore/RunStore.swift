@@ -8,6 +8,8 @@ import Foundation
 ///     meta.json             datum van de laatste backup
 ///     planned-routes.json   zelf geplande routes
 ///     coach-messages.json   meldingen van de coach die nog op Vandaag staan
+///     active-run.json       loop die nog bezig of nog niet opgeslagen is (herstel na afsluiten)
+///     gps-logs/<id>.csv     optioneel GPS-logboek per loop, niet in de backup
 public struct RunStore: Sendable {
     public let directory: URL
 
@@ -28,6 +30,8 @@ public struct RunStore: Sendable {
     var metaURL: URL { directory.appendingPathComponent("meta.json") }
     var plannedRoutesURL: URL { directory.appendingPathComponent("planned-routes.json") }
     var messagesURL: URL { directory.appendingPathComponent("coach-messages.json") }
+    var activeRunURL: URL { directory.appendingPathComponent("active-run.json") }
+    var gpsLogsDirectory: URL { directory.appendingPathComponent("gps-logs", isDirectory: true) }
     var runsDirectory: URL { directory.appendingPathComponent("runs", isDirectory: true) }
     func runURL(_ id: UUID) -> URL { runsDirectory.appendingPathComponent("\(id.uuidString).json") }
 
@@ -70,7 +74,55 @@ public struct RunStore: Sendable {
         if FileManager.default.fileExists(atPath: url.path) {
             try FileManager.default.removeItem(at: url)
         }
+        deleteGpsLog(id: id)
         try write(try summaries().filter { $0.id != id }, to: indexURL)
+    }
+
+    // MARK: - Loop die nog bezig is (22 dec)
+
+    /// Tussentijdse stand van een loop, zodat hij niet verloren gaat als iOS de app afsluit.
+    public func saveActiveRun(_ run: CompletedRun) throws {
+        try write(run, to: activeRunURL)
+    }
+
+    /// Een loop die nooit opgeslagen werd. Een onleesbaar bestand geeft gewoon niets.
+    public func activeRun() -> CompletedRun? {
+        (try? read(CompletedRun.self, from: activeRunURL)) ?? nil
+    }
+
+    public func deleteActiveRun() {
+        try? FileManager.default.removeItem(at: activeRunURL)
+    }
+
+    // MARK: - GPS-logboek (22 dec)
+
+    public static let keepGpsLogs = 10
+
+    /// Waar het logboek van een loop staat (of komt).
+    public func gpsLogURL(id: UUID) -> URL {
+        gpsLogsDirectory.appendingPathComponent("\(id.uuidString).csv")
+    }
+
+    public func hasGpsLog(id: UUID) -> Bool {
+        FileManager.default.fileExists(atPath: gpsLogURL(id: id).path)
+    }
+
+    public func deleteGpsLog(id: UUID) {
+        try? FileManager.default.removeItem(at: gpsLogURL(id: id))
+    }
+
+    /// Maakt een leeg logboek en ruimt de oudste op, zodat er hooguit `keepGpsLogs` staan.
+    public func createGpsLog(id: UUID) throws -> URL {
+        let fm = FileManager.default
+        try fm.createDirectory(at: gpsLogsDirectory, withIntermediateDirectories: true)
+        let old = try fm.contentsOfDirectory(at: gpsLogsDirectory, includingPropertiesForKeys: [.contentModificationDateKey])
+            .filter { $0.pathExtension == "csv" }
+            .map { (url: $0, date: (try? $0.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast) }
+            .sorted { $0.date > $1.date }
+        for log in old.dropFirst(RunStore.keepGpsLogs - 1) { try? fm.removeItem(at: log.url) }
+        let url = gpsLogURL(id: id)
+        try Data(GpsLog.header.utf8).write(to: url)
+        return url
     }
 
     // MARK: - Geplande routes
@@ -126,6 +178,7 @@ public struct RunStore: Sendable {
 
         for s in try summaries() {
             try? FileManager.default.removeItem(at: runURL(s.id))
+            deleteGpsLog(id: s.id)
         }
         try write([RunSummary](), to: indexURL)
         if let coach = backup.coach {

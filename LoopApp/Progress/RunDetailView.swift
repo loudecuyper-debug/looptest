@@ -106,6 +106,8 @@ struct RunDetailPage: View {
 
                     if !run.splits.isEmpty { SplitsCard(splits: run.splits) }
 
+                    if let log = model.gpsLogURL(for: run.id) { GpsLogCard(url: log, date: run.date) }
+
                     if let note = run.note {
                         Card(padding: 16) {
                             VStack(alignment: .leading, spacing: 6) {

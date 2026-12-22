@@ -820,8 +820,11 @@ struct LiveBlocksCard: View {
 struct AfterRunView: View {
     @EnvironmentObject var model: AppModel
     let run: CompletedRun
+    /// Enkel bij een loop die hersteld werd nadat de app afgesloten was: toch niet bewaren.
+    var onDiscard: (() -> Void)? = nil
     let onDone: () -> Void
 
+    @State private var confirmDiscard = false
     @State private var rpe: Int?
     @State private var pain: Bool?
     @State private var note = ""
@@ -840,9 +843,15 @@ struct AfterRunView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 VStack(alignment: .leading, spacing: 4) {
-                    SectionLabel("Loop afgerond")
+                    SectionLabel(onDiscard == nil ? "Loop afgerond" : "Loop hersteld")
                     Text("Hoe zwaar voelde het?")
                         .font(.system(size: 24, weight: .heavy))
+                    if onDiscard != nil {
+                        Text("De app werd afgesloten voor deze loop van \(DateText.short(run.date)) opgeslagen was. De laatste halve minuut kan ontbreken.")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(Theme.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 HStack {
                     StatBlock(label: "Afstand", value: Fmt.km2(run.distance), size: 19)
@@ -909,6 +918,15 @@ struct AfterRunView: View {
                     .buttonStyle(PrimaryButtonStyle(height: 52))
                     .disabled(rpe == nil || pain == nil)
                     .padding(.top, 4)
+
+                if let onDiscard {
+                    Button("Niet bewaren") { confirmDiscard = true }
+                        .buttonStyle(SecondaryButtonStyle(height: 48))
+                        .confirmationDialog("Loop niet bewaren?", isPresented: $confirmDiscard, titleVisibility: .visible) {
+                            Button("Niet bewaren", role: .destructive, action: onDiscard)
+                            Button("Annuleren", role: .cancel) {}
+                        }
+                }
             }
             .padding(.horizontal, Theme.margin)
             .padding(.vertical, 20)

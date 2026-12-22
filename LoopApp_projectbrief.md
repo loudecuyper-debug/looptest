@@ -249,7 +249,7 @@ Bestanden app (`LoopApp/`):
 - `Stats`: weekkilometers gepland vs. gelopen (op datum, dus ook vrije loopjes), PR's uit opeenvolgende volle km-splits (manuele loopjes enkel voor langste loop).
 - `Coach.moveWorkout`: verslepen binnen de week, resultaat `moved(warning:)`, `dayTaken`, `nothingToMove`, `alreadyDone`.
 
-## Status (18 oktober 2026, zie ook de versies hieronder; laatste versie 0.9 op 27 okt)
+## Status (18 oktober 2026, zie ook de versies hieronder; laatste versie 0.10 op 22 dec)
 - ✅ **LoopApp staat op de iPhone en opent (18 okt).** De route GitHub Actions → `LoopApp.ipa` → iloader → iPhone werkt.
 - 🔄 Naam Runner en nieuw icoon (18 okt): klaar in de repo-bestanden, nog te pushen en te controleren op de iPhone (build 0.3).
 - ✅ LoopCore (plan-brein, coach, opslag) volledig getest in GitHub Actions.
@@ -352,8 +352,31 @@ Op vraag van Louis: loopdagen wijzigen in de app zelf, coach-meldingen bewaren e
 
 Versie 0.9 (build 10). Controle: Swift-syntax met tree-sitter, echte build en tests in Actions nog te doen.
 
+## Versie 0.10 (22 dec 2026, GPS-logboek en betrouwbaardere afstand)
+Review van `RunTracker` en `LivePace` op vraag van Louis. Bevindingen in het Claude-document "Runner: afstand en tempo, bevindingen en plan". Keuze van Louis: logboek en fixes samen in één versie. De fixes zijn getest met gesimuleerde metingen, nog niet met echte loopjes.
+
+**Afstand** (`DistanceTracker`, LoopCore, tests `DistanceTrackerTests`):
+- Goed signaal: afstand tussen posities, zoals voorheen.
+- Zwak signaal (±15 m of slechter voor of na het stuk) en sprongen die niet bij de snelheid passen: snelheid × tijd. Een sprong telt dus niet meer alsnog mee na enkele seconden. Posities die achterliepen mogen wel inhalen.
+- Geen bruikbare positie: snelheid × tijd, en na 5 s zonder meting de pasteller (`CMPedometerData.distance`). Zonder pasteller de rechte lijn, hooguit 8 m/s. Gevolg: ook binnen of zonder GPS loopt de afstand nu door op de pasteller.
+- Het startpunt telt enkel als het hooguit 3 s oud en ±15 m of beter is.
+- Tijd = moment van de meting. Late metingen tellen mee zolang dat moment nog niet meegeteld is.
+- `WorkoutEngine.update(since:)`: een kilometer of blok dat tijdens een gat eindigt krijgt de juiste tijd.
+
+**Autopauze** (`AutoPause`, LoopCore): enkel met een bruikbare snelheid onder 0,8 m/s, minstens 5 s (een ontbrekende snelheid telt niet meer als stilstaan). De klok gaat terug naar het moment van stilvallen (`WorkoutEngine.rewind`), dus de totale tijd springt bij een autopauze enkele seconden terug: dat is de bedoeling. Hervatten kijkt naar de nauwkeurigheid.
+
+**Tempo nu** (`LivePace`): oud tempo hooguit 15 s zichtbaar, na een gat opnieuw beginnen.
+
+**Herstel na afsluiten** (`Run/RunRecorder.swift`): elke 30 s de stand in `active-run.json`, gewist na Opslaan. Bij de volgende start toont de app "Loop hersteld" (opslaan of niet bewaren).
+
+**GPS-logboek** (Instellingen › Lopen, standaard uit): elke meting in `gps-logs/<id>.csv`, ook de geweigerde, met de beslissing erbij. In het detail van de loop vergelijkt een kaart vijf afstanden, in totaal en per km: Runner, vorige versie (0.9), alle posities, snelheid × tijd, pasteller. CSV delen via het deelmenu. De laatste 10 blijven bewaard, niet in de backup. **Nooit in de repo zetten: die is openbaar en het bestand bevat het thuisadres.**
+
+Nog te beslissen met echte logboeken: of de afstand bij goed signaal van posities of van snelheid komt (kleine zigzags maken posities mogelijk te lang), en of de grens van 1,5 m/s voor de snelheid strenger moet.
+
+`build.yml`: enkel `main` maakt nog een release, een proefbuild van een andere branch niet. Versie 0.10 (build 11).
+
 ## Volgende stap
-1. **Versie 0.9 pushen** (bevat ook 0.8.1), LoopCore-tests (`DayScheduleTests`, `testCoachMessagesSurviveRestart`, `testMoveWorkoutNotToPastDay`) en app-build in Actions controleren, installeren via iloader.
-2. Op de iPhone: de rustige loop van maandag 26 okt verplaatsen (of meteen Loopdagen wijzigen, dan valt hij weg), widget toevoegen en kijken of hij gegevens toont (zo niet: App Group werkte niet, melden).
-3. Volgende loop: letten op de overzichtsbalk (staafje, verbreding bij intervallen) en of tempo "nu" rustig blijft, ook onder bomen of tussen hoge gebouwen.
+1. **Versie 0.10 naar `main`**, installeren via iloader. (0.9 staat sinds 27 okt op `main`, build en tests groen.)
+2. Logboek aanzetten en drie testloopjes doen met vergrendeld scherm: 5 rondes op een atletiekpiste (binnenbaan, 2 km), de gewone route, en een rustige loop met enkele stops waarvan één met de pauzeknop. CSV's delen in de projectthread.
+3. Op basis daarvan kiezen: posities, snelheid of een mengvorm.
 4. Openstaand: punten verslepen in de routeplanner, Apple Health (eerst nakijken of dat met een gratis Apple ID kan), loopband-modus.
