@@ -103,6 +103,23 @@ final class LivePaceTests: XCTestCase {
         XCTAssertNil(live.pace(at: 75.1))
     }
 
+    /// Metingen zonder bruikbare snelheid mogen het oude tempo niet langer laten staan (versie 0.9: 25 s).
+    func testUnusableFixesDoNotExtendOldPace() {
+        var live = LivePace()
+        for t in 0..<60 { live.addGPS(speed: sixMinutes, speedAccuracy: 0.4, at: Double(t)) }
+        for t in 60..<80 { live.addGPS(speed: -1, speedAccuracy: -1, at: Double(t)) }
+        XCTAssertNotNil(live.pace(at: 74))
+        XCTAssertNil(live.pace(at: 75.1))
+    }
+
+    /// Na een gat meteen het nieuwe tempo, zonder de metingen van ervoor.
+    func testFreshStartAfterGap() throws {
+        var live = LivePace()
+        for t in 0..<60 { live.addGPS(speed: sixMinutes, speedAccuracy: 0.4, at: Double(t)) }
+        live.addGPS(speed: 1000.0 / 450, speedAccuracy: 0.4, at: 120)
+        XCTAssertEqual(try XCTUnwrap(live.pace(at: 120)), 450, accuracy: 1)
+    }
+
     func testStandingStillGivesNoPace() {
         var live = LivePace()
         for t in 0..<60 { live.addGPS(speed: 0.3, speedAccuracy: 0.4, at: Double(t)) }

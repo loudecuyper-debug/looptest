@@ -255,9 +255,15 @@ public struct WorkoutEngine: Sendable {
 
     /// Nieuwe meting. `elapsed` is looptijd zonder pauzes, `distance` de totale afstand in meter,
     /// `pace` het actuele tempo (s/km) of nil als het nog niet bekend is.
-    public mutating func update(elapsed e: TimeInterval, distance d: Double, pace: Double?) -> EngineUpdate {
+    /// `since`: looptijd vanaf wanneer de nieuwe meters gelopen zijn. Zo krijgt een kilometer of blok dat
+    /// tijdens een GPS-gat eindigde toch de juiste tijd (22 dec), en niet die van het einde van het gat.
+    public mutating func update(elapsed e: TimeInterval, distance d: Double, pace: Double?,
+                                since: TimeInterval? = nil) -> EngineUpdate {
         var out = EngineUpdate()
         guard isStarted, !isFinished else { return out }
+        if let since, since < prevElapsed {
+            prevElapsed = max(since, stepStartElapsed, splitStartElapsed)
+        }
 
         addSplits(elapsed: e, distance: d, into: &out)
 
@@ -277,6 +283,17 @@ public struct WorkoutEngine: Sendable {
 
         remember(elapsed: e, distance: d)
         return out
+    }
+
+    /// Zet de klok terug, als achteraf blijkt dat je al stilstond (automatische pauze).
+    /// Nooit verder dan het begin van het huidige blok of de huidige kilometer. Geeft de nieuwe looptijd terug.
+    public mutating func rewind(to time: TimeInterval) -> TimeInterval {
+        guard isStarted, !isFinished, time < prevElapsed else { return prevElapsed }
+        let t = max(time, stepStartElapsed, splitStartElapsed)
+        prevElapsed = t
+        offSince = offSince.map { min($0, t) }
+        lastPaceCue = lastPaceCue.map { min($0, t) }
+        return t
     }
 
     /// Huidig blok overslaan.

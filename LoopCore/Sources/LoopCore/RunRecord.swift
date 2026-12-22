@@ -66,6 +66,15 @@ public struct RouteTrack: Codable, Equatable, Sendable {
         longitudes.append(longitude)
         times.append(time)
     }
+
+    /// Geen enkel punt later dan `time` (als de klok bij een automatische pauze teruggezet wordt).
+    public mutating func clampTimes(to time: Double) {
+        var i = times.count - 1
+        while i >= 0, times[i] > time {
+            times[i] = time
+            i -= 1
+        }
+    }
 }
 
 public struct CompletedRun: Codable, Equatable, Identifiable, Sendable {
